@@ -21,7 +21,7 @@ BASE_CONFIG = Path(__file__).resolve().parents[1] / "cfg" / "preprocess" / "base
 
 
 def convert_episode(episode, output_dir, settings, inpaint, visual_config, get_detector=None, *, mask_overrides=None,
-                    gripper_mode="fusion", inpaint_mode="fast"):
+                    gripper_mode="fusion", inpaint_mode="fast", mask_preview=False):
     target = output_dir / f"episode_{episode.id:06d}"
     if target.exists():
         raise FileExistsError(f"{target} already exists")
@@ -47,7 +47,7 @@ def convert_episode(episode, output_dir, settings, inpaint, visual_config, get_d
             pts, video = export_videos(
                 episode, staging, track, settings, projector, inpaint,
                 visual_config["visualkpts_gripper_finger_len"], visual_config["visualkpts_gripper_root_depth"],
-                detector=detector, mask_overrides=mask_overrides,
+                detector=detector, mask_overrides=mask_overrides, mask_preview=mask_preview,
             )
             original_method = video.pop("original_video_method", "copy")
         write_results(staging, episode, settings, track, pts, video, calibration_id, visual_config,
@@ -93,7 +93,7 @@ def load_inpainter(args):
         from preprocess.origindata_inpaint_fast import HumanEgoInpaint
         return HumanEgoInpaint(args.dinosam_config, args.lama_config, weights)
     from preprocess.origindata_inpaint_quality import QualityInpaint
-    return QualityInpaint(weights)
+    return QualityInpaint(weights, max_side=args.propainter_max_side)
 
 
 def main():
@@ -110,8 +110,13 @@ def main():
     parser.add_argument("--lama-config", type=Path, default=BASE_CONFIG / "Lama.yaml")
     parser.add_argument("--gripper-mode", choices=("fusion", "original"), default="fusion")
     parser.add_argument("--inpaint-mode", choices=("fast", "quality"), default="fast")
+    parser.add_argument("--propainter-max-side", type=int, choices=(640, 960, 1280), default=960,
+                        help="quality only: maximum ProPainter input dimension (default 960)")
+    parser.add_argument("--mask-preview", action="store_true", help="also export synchronized mask_preview.mp4")
     parser.add_argument("--weights-dir", type=Path, default=BASE_CONFIG.parents[2] / "weights")
     args = parser.parse_args()
+    if args.mask_preview and args.data_only:
+        parser.error("--mask-preview requires video export")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     logging.getLogger("sam2").setLevel(logging.WARNING)
 
@@ -160,7 +165,7 @@ def main():
                 episode = load_episode(root, metadata[episode_id])
                 convert_episode(episode, output_dir, settings, inpaint, visual_config, get_detector,
                                 mask_overrides=args.mask_overrides, gripper_mode=args.gripper_mode,
-                                inpaint_mode=args.inpaint_mode)
+                                inpaint_mode=args.inpaint_mode, mask_preview=args.mask_preview)
             except Exception as exc:
                 LOG.exception("episode %s: %s", episode_id, exc)
             else:

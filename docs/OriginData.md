@@ -65,7 +65,21 @@ python -m unittest preprocess.test_origindata
 - `original_overlay.mp4` 和 `inpainted_overlay.mp4` 共用线框。实线为通过重投影检查的三维夹爪，虚线为近似位置。无定位依据时留空。手、前臂与腕带按侧处理，掩膜可用时即使夹爪无法定位也可擦除。自动保护接触区附近的结构边缘和高光，透明物体、强遮挡仍可能产生残留或误擦。
 - `gripper_data.h5` 和 `language.json` 同时保留源语言事件和逐帧 UTF-8 JSON。`--data-only` 只生成这两项，省略投影、去手标记。
 
-快速模式共享 SAM2 编码，单独提示手指、腕部和前臂。低于局部 11 帧有效掩膜中位面积一半的区域和缺失区域尝试双向光流恢复，最长 3 帧。质量模式以 400 帧为一段运行 SAM3，重叠 50 帧。ProPainter 每次处理 80 帧及两侧各最多 10 帧上下文，统一融合重叠区。为控制内存，质量模式单独解码分割用的缩略视频，按帧号和 PTS 与渲染流核对。修复预测长边上限约 640 像素，合成到原分辨率。局部修复失败时保留原帧及可绘制线框，具体状态见有效性标记。
+快速模式共享 SAM2 编码，单独提示手指、腕部和前臂。质量模式用 SAM3 分别跟踪人、手、手腕、前臂、腕带、手表、腕部传感器和袖口，结合腕部方向、邻帧运动与前臂连接关系分配侧别。SAM3 在连续坐标段内每块最多 400 帧，重叠 50 帧，缩略视频按帧号和 PTS 与渲染流核对。
+
+两种模式分别检查手、前臂和佩戴设备。某部位缺失或面积低于邻近 11 帧中有效面积中位数的一半时，最多恢复 3 帧。要求同侧两端均有直接观测、双向光流结果一致且当前颜色相符。补标、时间异常和 SLAM 切换会阻断传播。接触区缩小膨胀范围，保留连续结构边缘、邻帧支持的纹理和高光。遮挡下的真实背景有时无法恢复。
+
+### 视频参数和掩膜预览
+
+```bash
+python -m preprocess.OriginDataPreprocess --input /data/OriginData \
+  --output-dir /data/OriginData_quality_v2 --episode 464 --episode 7370 \
+  --inpaint-mode quality --gripper-mode fusion --propainter-max-side 960 --mask-preview
+```
+
+- `--propainter-max-side` 只影响质量模式的内部修补分辨率。640、960（默认）、1280 对应初始分块长度 100、48、28 帧，重叠 20、9、5 帧。显存不足时先缩短分块，再降低分辨率，后续块继续使用回退配置。日志打印实际推理尺寸，输出保持原分辨率。修补失败时保留原画与线框。
+- `--mask-preview` 额外生成与正式视频同帧、同 PTS 的 `mask_preview.mp4`，默认关闭，不能与 `--data-only` 同用。红色表示左侧，蓝色表示右侧，黄色为腕部设备，紫色为光流恢复像素，绿色为保护区。预览显示提交给修补模型的区域，修补是否成功需看 `inpaint_valid_by_side`。该标记不能保证画面完全无残留。
+- HTML 查看器显示定位来源及直接投影失败原因，兼容无诊断字段的旧文件。仅供方二维点可用时，按两指尖中点定位，手腕出画时可用其余可见掌指关节估计方向。此类结果始终为虚线，开口仍取该帧的 `jaw_width_m`，无足够依据时留空。
 
 ## 数据与标定
 
@@ -80,6 +94,9 @@ python -m unittest preprocess.test_origindata
 | fingertip_force_mN、fingertip_force_valid | T×4 | 原始 float32 估计力及逐通道有效性，无效值仍保留，缺失为 NaN |
 | pose_valid、action_valid | T×2、(T−1)×2 | 无效侧对应七维为 NaN，训练前先处理 NaN 再按侧使用掩码 |
 | projection_mode、projection_valid、projection_interpolated、reprojection_error_px | T×2 | 0 留空、1 可靠、2 近似三维、3 近似二维。另存可靠性、插值和像素误差 |
+| projection_source | T×2 | 0 留空、1 全图 RGB、2 局部 RGB、3 已验证标定、4 邻帧、5 插值、6 RGB 二维、7 供方二维、8 局部掌点 |
+| projection_failure_reason | T×2 | 直接投影结果。0 成功、1 未检测、2 姿态无效、3 缺二维参考、4 可用点不足、5 指尖不可见、6 配准未通过、7 线框出画、8 投影异常。后续补画保留原失败原因 |
+| mask_recovered_by_side、wearable_mask_by_side | T×2 | 提交修补的掩膜是否包含光流恢复区域、腕部设备区域 |
 | inpaint_valid_by_side、inpaint_valid | T×2、T | 实际应用修复的侧别、所有在场手均处理且至少有一侧成功 |
 | task_index、language_persistent | T | 任务索引和该行完整标注 |
 | frame_index、source_frame_index、source_row_index | T | 片段内序号、供方源帧号、Parquet 的 index |

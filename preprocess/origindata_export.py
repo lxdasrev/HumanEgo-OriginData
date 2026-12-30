@@ -7,6 +7,7 @@ from scipy.spatial.transform import Rotation
 
 from preprocess.origindata_geometry import fingertip_force, make_actions
 from preprocess.origindata_input import VIDEO_KEY
+from preprocess.origindata_projection import SOURCE_NAMES, FAILURE_NAMES
 
 
 def write_results(folder, episode, settings, track, pts, video, calibration_id, visual_config=None, *,
@@ -72,6 +73,9 @@ def write_results(folder, episode, settings, track, pts, video, calibration_id, 
             gripper_quaternion_order="qx,qy,qz,qw",
             calibration_json=json.dumps(settings.raw, ensure_ascii=False),
         )
+        if video is not None:
+            h5.attrs["projection_source_legend"] = json.dumps(SOURCE_NAMES)
+            h5.attrs["projection_failure_reason_legend"] = json.dumps(FAILURE_NAMES)
         if visual_config is not None:
             for name in ("visualkpts_gripper_finger_len", "visualkpts_gripper_root_depth"):
                 h5.attrs[name] = float(visual_config[name])
@@ -104,6 +108,14 @@ def check_results(folder, episode, numeric):
             if modes.shape != (n, 2) or not np.isin(modes, [0, 1, 2, 3]).all() or not np.array_equal(
                     modes == 1, data["projection_valid"][:]):
                 raise ValueError("projection validity mismatch")
+            if "projection_source" in data:
+                source = data["projection_source"][:]
+                failure = data["projection_failure_reason"][:]
+                if (source.shape != modes.shape or failure.shape != modes.shape
+                        or np.any(source >= len(SOURCE_NAMES)) or np.any(failure >= len(FAILURE_NAMES))
+                        or np.any((source == 0) != (modes == 0))
+                        or np.any((source >= SOURCE_NAMES.index("rgb_2d")) != (modes == 3))):
+                    raise ValueError("projection diagnostics mismatch")
         labels = data["language_persistent"].asstr()[:]
         if [json.loads(row) for row in labels] != episode.columns["language_persistent"]:
             raise ValueError("language alignment mismatch")
