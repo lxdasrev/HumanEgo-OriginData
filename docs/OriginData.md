@@ -93,3 +93,28 @@ python -m unittest preprocess.test_origindata
 
 可选 `--mask-overrides DIR` 读取 `DIR/episode_XXXXXX.npz`。补标使用 frame_index、source_timestamp_ns、side（0 左，1 右）和 masks（N×H×W，原分辨率布尔或 0/1/255）。保护区域使用 protect_frame_index、protect_source_timestamp_ns 和 protect_masks。两组独立可选，重复索引、帧号或时钟错位时报错。
 
+## 离线三维查看器
+
+在转换环境里安装 Plotly。将第二个路径换成已有导出中的 HDF5 路径。
+
+```bash
+python -m pip install plotly
+
+python -m preprocess.OriginDataVisualize \
+    --source /data/OriginData \
+    --gripper /data/OriginData_humanego/episode_000464/gripper_data.h5
+
+python -m preprocess.OriginDataVisualizeOriginal \
+    --source /data/OriginData \
+    --gripper /data/OriginData_humanego/episode_000464/gripper_data.h5
+```
+
+默认在 HDF5 同目录分别生成 `hand_gripper_3d_with_video.html` 和
+`hand_gripper_3d_original_only.html`。前者嵌入原视频和两路叠加视频，后者只嵌入原视频。
+两者都可用 `--output /path/to/view.html` 指定输出，或用 `--original-video /path/to/original.mp4`
+指定另一份帧数和 PTS 完全匹配的原视频。HTML 可以单独复制到 Windows，用新版 Edge 或 Chrome 离线打开。
+
+三维图使用当前 SLAM 段的世界坐标，视频保持头戴相机视角。用滑块或单步按钮对比同一帧，
+拖动和滚轮可联动调整两幅三维图的视角。动作有效性对应进入当前帧的动作。
+缺失视频显示占位提示，纯数据导出也可查看三维回放。已有视频如果与 HDF5 帧数或 PTS 不一致，
+查看器会报出首个不一致的帧。生成页面只需要已有数据产物和源数据，不加载视频转换模型。

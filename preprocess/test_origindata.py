@@ -115,6 +115,27 @@ class OriginDataTest(unittest.TestCase):
             language = [json.loads(row) for row in data["language_persistent"].asstr()[:]]
             self.assertEqual(language, self.episode.columns["language_persistent"])
 
+    def test_viewer_restarts_at_slam_boundary_and_preserves_valid_side(self):
+        from preprocess.OriginDataVisualize import replay_actions
+
+        self.episode.columns["observation.slam.frame_id"] = [2, 3, 1]
+        for mode in ("fusion", "original"):
+            with self.subTest(mode=mode):
+                track = build_track(self.episode, self.settings, mode)
+                action, valid, _ = make_actions(track, self.episode.timestamps, max_gap_s=2)
+                state = track.state.reshape(-1, 2, 7)
+                quaternion = track.quaternion.reshape(-1, 2, 4)
+                origins, rotations, opening, restarts, _ = replay_actions(
+                    state, quaternion, track.pose_valid, action.reshape(-1, 2, 7), valid, track.segment,
+                )
+                np.testing.assert_allclose(origins, state[..., :3], atol=1e-8, equal_nan=True)
+                np.testing.assert_allclose(rotations, track.pose_world[..., :3, :3], atol=1e-8, equal_nan=True)
+                np.testing.assert_allclose(opening, state[..., 6], atol=1e-8, equal_nan=True)
+                np.testing.assert_array_equal(restarts, [[False, False], [False, False], [False, True]])
+                valid[1, 1] = True
+                with self.assertRaisesRegex(ValueError, "action 1 crosses a SLAM segment boundary"):
+                    replay_actions(state, quaternion, track.pose_valid, action.reshape(-1, 2, 7), valid, track.segment)
+
     @unittest.skipUnless(find_spec("av"), "PyAV unavailable")
     def test_variable_pts_video_segment(self):
         import av
