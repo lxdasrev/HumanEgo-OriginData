@@ -317,6 +317,31 @@ class OriginDataTest(unittest.TestCase):
             self.assertIsNone(recover_arm_mask([frame(0, mask)], frame(1), [frame(5, mask)], 0, prompt))
             self.assertIsNone(recover_arm_mask([frame(0, mask)], frame(1, present=False), [frame(2, mask)], 0, prompt))
 
+    @unittest.skipUnless(find_spec("cv2"), "OpenCV unavailable")
+    def test_prepare_region_protects_edges_with_flat_or_nested_hough_lines(self):
+        from preprocess.origindata_masks import prepare_region
+
+        image = np.zeros((90, 160, 3), dtype=np.uint8)
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        mask[30:60, 30:60] = True
+        protect = np.zeros_like(mask)
+        points = np.full((2, 21, 2), np.nan)
+        points[0, 4] = [30, 45]
+        segments = np.array([[15, 45, 38, 45], [20, 10, 60, 10]], dtype=np.int32)
+
+        for shape in ((2, 4), (2, 1, 4), (1, 2, 4)):
+            with self.subTest(shape=shape):
+                with patch("cv2.HoughLinesP", return_value=segments.reshape(shape)):
+                    hole, guard = prepare_region(image, mask, points, protect)
+                self.assertTrue(guard[45, 30])
+                self.assertFalse(hole[45, 30])
+                self.assertTrue(hole[50, 35])
+
+        with patch("cv2.HoughLinesP", return_value=None):
+            hole, guard = prepare_region(image, mask, points, protect)
+        self.assertFalse(guard.any())
+        self.assertTrue(hole[45, 30])
+
     @unittest.skipUnless(find_spec("cv2") and find_spec("onnxruntime"), "inpainting dependencies unavailable")
     def test_lama_keeps_protected_pixels_after_feathering(self):
         from preprocess.Lama import LamaEngine

@@ -178,7 +178,8 @@ def prepare_region(image, mask, points, protect):
         lines = cv2.HoughLinesP(edge, 1, np.pi/180, length, minLineLength=length, maxLineGap=3)
         if lines is not None:
             structures = np.zeros_like(edge)
-            for x, y, u, v in lines[:, 0]:
+            # OpenCV may return either (N, 1, 4) or (N, 4).
+            for x, y, u, v in lines.reshape(-1, 4):
                 if closed[y, x] and closed[v, u]:
                     continue
                 cv2.line(structures, (x,y), (u,v), 1, 2)
