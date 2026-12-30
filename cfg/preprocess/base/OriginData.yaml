@@ -1,0 +1,11 @@
+# Assumed supplier camera -> SLAM head extrinsics. Override with measured calibration if available.
+joint_indices: {wrist: 0, thumb_mcp: 2, thumb_tip: 4, index_mcp: 5, index_tip: 8}
+head_from_supplier:
+  - [1, 0, 0, 0]
+  - [0, 1, 0, 0]
+  - [0, 0, 1, 0]
+  - [0, 0, 0, 1]
+opening_distance_m:
+  left: [0.033, 0.100]
+  right: [0.033, 0.100]
+jaw_width_m: [0, 0.085]

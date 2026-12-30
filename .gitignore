@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+/weights/*
+!/weights/README.md
+/third_party/sam3/
+/third_party/ProPainter/
+

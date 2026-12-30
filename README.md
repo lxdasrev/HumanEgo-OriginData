@@ -1,3 +1,5 @@
+[OriginData dual-gripper conversion and setup](docs/OriginData.md)
+
 <h3 align="center">🎉 HumanEgo is now fully released — code, dataset &amp; docs are all live! (June 7, 2026) 🎉</h3>
 
 <p align="center">

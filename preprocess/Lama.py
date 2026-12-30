@@ -42,6 +42,7 @@ import uuid
 import atexit
 import tempfile
 import subprocess
+from pathlib import Path
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -83,14 +84,19 @@ class LamaEngine:
     Core engine handling ONNX Runtime sessions, pre-processing (dilation & resizing), 
     and post-processing (blending) for the LaMa model.
     """
-    def __init__(self, cfg_path):
+    def __init__(self, cfg_path, *, weights_dir=None):
         self.cfg_path = cfg_path
         self.cfg = load_cfg(cfg_path)
 
+        if weights_dir is None:
+            model_path = hf_hub_download(repo_id=self.cfg.lama_repo_id, filename=self.cfg.lama_filename)
+        else:
+            checkpoint = Path(weights_dir) / self.cfg.lama_filename
+            if not checkpoint.is_file():
+                raise FileNotFoundError(f"LaMa checkpoint missing: {checkpoint}")
+            model_path = str(checkpoint)
+
         print(f"║ [System] Initializing LaMa Inpainter on GPU...")
-        
-        # Download or retrieve cached model from HuggingFace Hub
-        model_path = hf_hub_download(repo_id=self.cfg.lama_repo_id, filename=self.cfg.lama_filename)
         
         # Configure ONNX Runtime Providers for optimal GPU execution
         providers =[
@@ -107,7 +113,7 @@ class LamaEngine:
         if 'CUDAExecutionProvider' not in self.session.get_providers():
             print("║ [Warning] CUDA not available for LaMa, falling back to CPU!")
 
-    def inpaint(self, image: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    def inpaint(self, image: np.ndarray, mask: np.ndarray, *, protect_mask=None, expand_mask=True) -> np.ndarray:
         """
         Executes the inpainting process on a single image-mask pair.
         
@@ -125,7 +131,13 @@ class LamaEngine:
         # Expand the mask slightly to ensure object boundaries and shadows are fully covered
         k = self.cfg.lama_mask_dilation
         kernel = np.ones((k, k), np.uint8)
-        mask = cv2.dilate(mask, kernel, iterations=2)
+        if expand_mask:
+            mask = cv2.dilate(mask, kernel, iterations=2)
+        if protect_mask is not None:
+            protect_mask = np.asarray(protect_mask, dtype=bool)
+            if protect_mask.shape != (h, w):
+                raise ValueError("protection mask must match the input image")
+            mask[protect_mask] = 0
 
         # 2. Preprocess Input Arrays
         # Resize image to network input size and normalize to[0, 1]
@@ -153,6 +165,8 @@ class LamaEngine:
         # Soft blending: Use Gaussian blur on the mask to seamlessly blend 
         # the inpainted regions into the original high-resolution background.
         mask_blur = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (5, 5), 0)[..., None]
+        if protect_mask is not None:
+            mask_blur[protect_mask] = 0
         final = output_high_res * mask_blur + image * (1 - mask_blur)
 
         return final.astype(np.uint8)

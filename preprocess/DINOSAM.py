@@ -25,6 +25,7 @@ import torch
 import numpy as np
 import gc
 import argparse
+from pathlib import Path
 from tqdm import tqdm
 from PIL import Image
 import time
@@ -67,19 +68,34 @@ def run_dinosam_subprocess(mps_path: str, cfg_path: str, export_video: bool = Tr
 
 class DINOSAMEngine:
     """Model Engine for DINO and SAM2."""
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, weights_dir=None):
         self.cfg = cfg
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        
-        print(f"║ [System] Initializing Models on {self.device}...")
-        self.processor = AutoProcessor.from_pretrained(self.cfg.dino_model_id)
-        self.dino_model = AutoModelForZeroShotObjectDetection.from_pretrained(self.cfg.dino_model_id).to(self.device)
-        
-        ckpt_path = hf_hub_download(repo_id=self.cfg.sam2_repo_id, filename=self.cfg.sam2_checkpoint_name)
-        self.predictor = SAM2ImagePredictor(build_sam2(self.cfg.sam2_config, ckpt_path, device=self.device))
+        dino_source = cfg.dino_model_id
+        ckpt_path = None
+        use_local = weights_dir is not None
+        if use_local:
+            weights_dir = Path(weights_dir)
+            dino_dir = weights_dir / "grounding-dino-tiny"
+            if not dino_dir.is_dir():
+                raise FileNotFoundError(f"Grounding DINO model directory missing: {dino_dir}")
+            dino_source = str(dino_dir)
+            checkpoint = weights_dir / "sam2" / cfg.sam2_checkpoint_name
+            if not checkpoint.is_file():
+                raise FileNotFoundError(f"SAM2 checkpoint missing: {checkpoint}")
+            ckpt_path = str(checkpoint)
 
-    def predict_frame_internal(self, image_np, text_prompt):
-        """Internal prediction function using pre-set image in predictor."""
+        print(f"║ [System] Initializing Models on {self.device}...")
+        self.processor = AutoProcessor.from_pretrained(dino_source, local_files_only=use_local)
+        self.dino_model = AutoModelForZeroShotObjectDetection.from_pretrained(
+            dino_source, local_files_only=use_local
+        ).to(self.device)
+        if ckpt_path is None:
+            ckpt_path = hf_hub_download(repo_id=cfg.sam2_repo_id, filename=cfg.sam2_checkpoint_name)
+        self.predictor = SAM2ImagePredictor(build_sam2(cfg.sam2_config, ckpt_path, device=self.device))
+
+    def detect_boxes(self, image_np, text_prompt):
+        """Detect pixel-space boxes without running the SAM2 predictor."""
         image_pil = Image.fromarray(cv2.cvtColor(image_np, cv2.COLOR_BGR2RGB))
         W, H = image_pil.size
         
@@ -94,11 +110,7 @@ class DINOSAMEngine:
         filtered_logits = logits[mask_filter]
         filtered_boxes = boxes[mask_filter]
         
-        if len(filtered_boxes) == 0:
-            return None, 0.0, None, None
-
         confidences = filtered_logits.max(-1)[0].cpu().numpy()
-        avg_conf = np.mean(confidences)
         
         pixel_boxes = filtered_boxes * torch.Tensor([W, H, W, H]).to(self.device)
         cx, cy, w, h = pixel_boxes.unbind(-1)
@@ -106,6 +118,14 @@ class DINOSAMEngine:
         x2, y2 = cx + 0.5 * w, cy + 0.5 * h
         input_boxes = torch.stack([x1, y1, x2, y2], dim=-1).cpu().numpy()
 
+        return input_boxes, confidences
+
+    def predict_frame_internal(self, image_np, text_prompt):
+        """Segment the detected boxes using the pre-set image in the predictor."""
+        input_boxes, confidences = self.detect_boxes(image_np, text_prompt)
+        if not len(input_boxes):
+            return None, 0.0, None, None
+        avg_conf = np.mean(confidences)
         masks, _, _ = self.predictor.predict(box=input_boxes, multimask_output=False)
         
         combined_mask = np.any(masks.squeeze(), axis=0) if masks.ndim > 3 else masks.squeeze()
