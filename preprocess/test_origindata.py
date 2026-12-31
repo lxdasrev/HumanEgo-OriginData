@@ -434,7 +434,7 @@ class OriginDataTest(unittest.TestCase):
         with patch("preprocess.origindata_video.source_frames", wraps=source_frames) as decode:
             actual, validity = export_videos(
                 episode, self.root, track, self.settings, automatic, inpaint, 0.06, 0.03,
-                detector=lambda image, supplier_pixels: next(frames), mask_overrides=self.root, mask_preview=True,
+                detector=lambda image, supplier_pixels: next(frames), mask_overrides=self.root,
             )
         self.assertEqual(decode.call_count, 1)
         np.testing.assert_array_equal(actual, pts)
@@ -445,7 +445,7 @@ class OriginDataTest(unittest.TestCase):
         np.testing.assert_array_equal(validity["inpaint_override_by_side"], validity["inpaint_valid_by_side"])
         self.assertEqual(len(calls), 1)
         self.assertFalse(calls[0][guard[0]].any())
-        for name in ("original.mp4", "original_overlay.mp4", "inpainted_overlay.mp4", "mask_preview.mp4"):
+        for name in ("original.mp4", "original_overlay.mp4", "inpainted_overlay.mp4"):
             verify_pts(self.root / name, pts)
         self.assertEqual(episode.video.read_bytes(), (self.root / "original.mp4").read_bytes())
         with av.open(str(episode.video)) as source, av.open(str(self.root / "original.mp4")) as original:
@@ -461,11 +461,7 @@ class OriginDataTest(unittest.TestCase):
         )
         self.assertFalse(flags["projection_valid"].any())
         self.assertFalse(flags["inpaint_valid"].any())
-        # RGB is absent, but supplied observations still permit dashed 2D jaws.
-        self.assertTrue((flags["projection_mode"] == 3).any())
-        self.assertTrue(np.isin(flags["projection_mode"], [0, 3]).all())
-        self.assertEqual(flags["projection_mode"][2, 0], 0)  # detected=False
-        self.assertTrue((flags["projection_source"][flags["projection_mode"] == 3] == 7).all())
+        self.assertFalse(flags["projection_mode"].any())
         self.assertEqual(len(calls), 1)
         for name in ("original.mp4", "original_overlay.mp4", "inpainted_overlay.mp4"):
             verify_pts(all_invalid / name, pts)
@@ -659,159 +655,6 @@ class OriginDataTest(unittest.TestCase):
         self.assertFalse(extended[63, 50])
         self.assertFalse(extended[225, 95])
 
-    def test_padded_crop_preserves_pixels_and_side(self):
-        from preprocess.origindata_projection import MediaPipeHandDetector
-        detector = MediaPipeHandDetector.__new__(MediaPipeHandDetector)
-        points = np.column_stack((np.arange(21), np.arange(21)*2.))
-        supplied = np.stack((points, points+150))
-        def detect(frame, hand):
-            if frame.shape[:2] == (240, 320):
-                return np.stack([np.full_like(points, np.nan), hand[1]])
-            self.assertTrue(np.all(frame[0, 0] == 0))
-            self.assertTrue(np.all(frame[38, 38] == 255))
-            return hand + 1
-        detector._detect = detect
-        found = detector(np.full((240, 320, 3), 255, np.uint8), supplied)
-        np.testing.assert_array_equal(found, [points+1, points+150])
-        np.testing.assert_array_equal(detector.cropped, [True, False])
-
-    def test_supplier_partial_palm_requires_both_tips(self):
-        from preprocess.origindata_video import supplier_gripper
-        from preprocess.origindata_projection import Projector
-        cfg = SimpleNamespace(joint_indices=(0, 2, 4, 5, 8), jaw_width_m=(0., .085))
-        proj = Projector(None, "cam", {"K_left": np.eye(3)}, resolution=(320, 240))
-        proj.clip_segments = lambda p: p
-        p = np.full((21, 2), np.nan)
-        p[[0, 2, 4, 5, 6, 8, 9, 10, 17, 18]] = [
-            [120, 260], [80, 202], [90, 160], [150, 202], [150, 171], [140, 160],
-            [170, 202], [170, 171], [200, 202], [200, 171]]
-        xyz = np.column_stack((p/1000, np.ones(21)))
-        frame = SimpleNamespace(supplied=[p, None])
-        args = (frame, 0, xyz, cfg, proj, .025, "fusion", .06, .03)
-        jaws, source = supplier_gripper(*args)
-        self.assertEqual(source, "partial_palm")
-        self.assertAlmostEqual(np.linalg.norm(jaws[4]-jaws[3]), 25)
-        np.testing.assert_allclose((jaws[4]+jaws[3])/2, (p[4]+p[8])/2)
-        p[4] = np.nan
-        self.assertFalse(supplier_gripper(*args)[0])
-        p[:] = 0
-        self.assertFalse(supplier_gripper(*args)[0])
-
-    @unittest.skipUnless(find_spec("cv2"), "OpenCV unavailable")
-    def test_accessory_assignment_and_part_recovery(self):
-        from preprocess.origindata_masks import HandPrompt, assign_parts
-        from preprocess.origindata_video import prepare_mask
-        shape = (240, 320)
-        p = np.full((21, 2), np.nan)
-        p[[0, 9, 5, 17]] = [(115, 90), (115, 50), (105, 55), (125, 55)]
-        prompts = [HandPrompt.build(p, p+110, shape), None]
-        hand = np.zeros(shape, bool)
-        hand[45:147, 95:135] = True
-        band = np.zeros(shape, bool)
-        band[150:164, 90:140] = True
-        band[190:210, 10:45] = True
-        def frame(i, include):
-            regions = [("hand", shape, np.packbits(hand))]
-            if include:
-                regions.append(("wristband", shape, np.packbits(band)))
-            masks, parts = assign_parts(regions, prompts, [True, False], shape)
-            return SimpleNamespace(index=i, pts=i, image=np.zeros((*shape, 3), np.uint8), prompts=prompts,
-                                   points=np.stack([p, p+110]), masks=masks, parts=parts,
-                                   present=np.array([True, False]), manual=np.zeros(2, bool),
-                                   protect=np.zeros(shape, bool))
-        left, mid, right = frame(0, True), frame(1, False), frame(2, True)
-        self.assertTrue(left.masks[0][154, 110])
-        self.assertFalse(left.masks[0][200, 20])
-        self.assertIsNone(left.masks[1])
-        mid.protect[154, 110] = True
-        previews = []
-        with patch("preprocess.origindata_masks.warp_arm_mask",
-                   side_effect=lambda src, dst, side, prompt, part: src.parts[side][part]):
-            mask, _, valid, recovered, wearable = prepare_mask(mid, [left], [right],
-                lambda image, pts: previews.append(image))
-            self.assertTrue(valid[0] and recovered[0] and wearable[0])
-            self.assertFalse(mask[154, 110])
-            self.assertTrue(mask[154, 120])
-            self.assertGreater(previews[0][154, 110, 1], 0)
-            self.assertGreater(previews[0][154, 120, 0], 0)
-            right.index = 5
-            self.assertFalse(any(prepare_mask(mid, [left], [right])[3]))
-
-    @unittest.skipUnless(find_spec("torch") and find_spec("cv2"), "repair dependencies unavailable")
-    def test_oom_shrinks_window_before_resolution(self):
-        from preprocess.origindata_inpaint_quality import QualityInpaint
-        painter = QualityInpaint.__new__(QualityInpaint)
-        calls = []
-        def predict(jobs):
-            calls.append((len(jobs), painter.max_side))
-            if painter.max_side > 640:
-                raise RuntimeError("CUDA out of memory")
-            return {i: j.image+1 for i,j in enumerate(jobs)}
-        painter.predict = predict
-        def job(i):
-            return SimpleNamespace(index=i, image=np.full((4, 4, 3), i, np.uint8),
-                                   mask=np.ones((4, 4), bool), protect=np.eye(4, dtype=bool),
-                                   valid=np.ones(2, bool))
-        results = list(painter.repair(job(i) for i in range(107)))
-        self.assertEqual(calls[:5], [(48,960), (24,960), (12,960), (8,960), (8,640)])
-        self.assertEqual([int(im[0,1,0]) for _,im in results], list(range(1,108)))
-        self.assertEqual([int(im[1,1,0]) for _,im in results], list(range(107)))
-
-    @unittest.skipUnless(find_spec("cv2"), "OpenCV unavailable")
-    def test_automatic_mask_discards_detached_garment_and_other_hand(self):
-        from preprocess.origindata_masks import HandPrompt, refine_anatomy
-        shape = (240,320)
-        points = np.full((21,2), np.nan)
-        points[[0, 5, 9, 17, 4, 8]] = [(125,90), (110,55), (125,50), (140,55), (102,40), (115,25)]
-        prompt = HandPrompt.build(points, points+[140,0], shape)
-        mixed = np.zeros(shape, bool)
-        mixed[22:150,95:160] = True
-        mixed[40:160,225:300] = True
-        mixed[10:22,160:220] = True
-        image = np.full((*shape,3), 155, np.uint8)
-        image[55:,112:140] = (76,112,152)
-        result = refine_anatomy(image, mixed, points, prompt)
-        self.assertTrue(result[40,110] and result[180,125])
-        self.assertFalse(result[:,205:].any())
-        self.assertFalse(result[15,175])
-
-    @unittest.skipUnless(find_spec("cv2"), "OpenCV unavailable")
-    def test_motion_warp_rejects_occluded_band_pixels(self):
-        from preprocess.origindata_masks import HandPrompt, warp_arm_mask
-        shape = (240,320)
-        image = np.full((*shape,3), 80, np.uint8)
-        seed = np.zeros(shape, bool)
-        seed[135:175,90:145] = True
-        image[seed] = np.random.default_rng(5).integers(0,95,(seed.sum(),3), np.uint8)
-        p = np.full((21,2), np.nan)
-        p[[0, 9, 5, 17]] = [(115, 90), (115, 50), (105, 55), (125, 55)]
-        prompt = HandPrompt.build(p, np.full_like(p,np.nan), shape)
-        past = SimpleNamespace(points=[p], image=image, parts=[{"wearable": seed}])
-        now = SimpleNamespace(points=[p], image=image.copy())
-        now.image[140:144,95:99] = 255
-        mask = warp_arm_mask(past, now, 0, prompt, "wearable")
-        self.assertIsNotNone(mask)
-        self.assertTrue(mask[165,115])
-        self.assertFalse(mask[140:144,95:99].any())
-
-    def test_sam3_never_tracks_through_clock_or_slam_reset(self):
-        from preprocess.origindata_inpaint_quality import QualityInpaint
-        episode = self.episode
-        episode.columns["observation.slam.frame_id"] = [7, 0, 1]
-        episode.meta["source_timestamp_gap_threshold_s"] = .034
-        calls = []
-        def mock_segment(images):
-            calls.append(len(images))
-            return [[] for _ in images]
-        painter = QualityInpaint.__new__(QualityInpaint)
-        painter.track_instances = mock_segment
-        proxy = SimpleNamespace(to_image=lambda: SimpleNamespace(thumbnail=lambda dims: None))
-        with patch("preprocess.origindata_video.source_frames",
-                   return_value=[(proxy, i*33) for i in range(3)]):
-            result = list(painter.instances(episode))
-        self.assertEqual(calls,[1,1,1])
-        self.assertEqual(result,[(0,0,[]),(1,33,[]),(2,66,[])])
-
     def test_quality_prompt_fallback_and_session_close(self):
         from preprocess.origindata_inpaint_quality import QualityInpaint
         calls = []
@@ -825,10 +668,9 @@ class OriginDataTest(unittest.TestCase):
         painter.predictor = SimpleNamespace(handle_request=request, handle_stream_request=lambda req: [
             {"frame_index": 1, "outputs": {"out_binary_masks": np.eye(6, dtype=bool)[None]}}])
         result = painter.track_instances([None]*10)
-        self.assertEqual(tuple(row[0] for row in result[1]), painter.PROMPTS)
-        self.assertEqual([r["frame_index"] for r in calls if r["type"] == "add_prompt"],
-                         [5, 0]*len(painter.PROMPTS))
-        self.assertEqual(sum(r["type"] == "close_session" for r in calls), len(painter.PROMPTS))
+        self.assertEqual(len(result[1]), 4)
+        self.assertEqual([r["frame_index"] for r in calls if r["type"] == "add_prompt"], [5, 0]*4)
+        self.assertEqual(sum(r["type"] == "close_session" for r in calls), 4)
 
 
 if __name__ == "__main__":

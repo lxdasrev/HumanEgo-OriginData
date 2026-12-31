@@ -4,21 +4,6 @@ import numpy as np
 from preprocess.origindata_geometry import GRIPPER_EDGES, gripper_vertices
 
 
-SOURCE_NAMES = ("hidden", "rgb", "rgb_crop", "profile", "neighbor", "interpolated",
-                "rgb_2d", "supplier_2d", "partial_palm")
-FAILURE_NAMES = ("none", "not_detected", "invalid_pose", "missing_reference", "insufficient_points",
-                 "tip_not_visible", "registration_failed", "outside_image", "projection_error")
-
-
-def reference_failure(projector, points, reference, tips):
-    visible = projector.visible_pixels(reference) & np.isfinite(points).all(axis=1)
-    if not visible.any():
-        return "missing_reference"
-    if not visible[list(tips)].all():
-        return "tip_not_visible"
-    return "insufficient_points" if visible.sum() < 6 else "registration_failed"
-
-
 def associate_hand_landmarks(candidates, supplier_pixels):
     """Match detections to the supplier's left/right tracks by their palm positions."""
     palm_indices = [0, 5, 9, 13, 17]
@@ -77,7 +62,6 @@ class MediaPipeHandDetector:
     def __call__(self, frame, supplier_pixels):
         """Retry only missed hands at higher local resolution, keeping full-image coordinates."""
         detected = self._detect(frame, supplier_pixels)
-        self.cropped = np.zeros(2, dtype=bool)
         h, w = frame.shape[:2]
         for side in np.flatnonzero(~np.isfinite(detected).all(axis=(1, 2))):
             hand = supplier_pixels[side]
@@ -86,19 +70,13 @@ class MediaPipeHandDetector:
                 continue
             lower, upper = hand[visible].min(axis=0), hand[visible].max(axis=0)
             span = round(float(np.max(upper-lower)) * 1.9)
-            if span < 32 or span > max(h, w):
+            if span < 32 or span >= min(h, w):
                 continue
-            # Keep the palm centred even at an image edge. Padding must not
-            # mirror a second hand into the detector's field of view.
-            origin = np.floor((lower + upper - span)/2).astype(int)
+            origin = np.clip(((lower + upper - span)/2).astype(int), 0, [w-span, h-span])
             x, y = origin
-            patch = np.zeros((span, span, 3), dtype=frame.dtype)
-            l, t, r, b = max(0, x), max(0, y), min(w, x+span), min(h, y+span)
-            patch[t-y:b-y, l-x:r-x] = frame[t:b, l:r]
-            local = self._detect(patch, supplier_pixels - origin)
+            local = self._detect(frame[y:y+span, x:x+span], supplier_pixels - origin)
             if np.isfinite(local[side]).all():
                 detected[side] = local[side] + origin
-                self.cropped[side] = True
         return detected
 
     def close(self):

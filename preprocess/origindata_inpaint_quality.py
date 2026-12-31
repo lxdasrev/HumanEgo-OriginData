@@ -1,12 +1,12 @@
 """Bounded SAM3 video sessions and overlapping ProPainter repairs for OriginData."""
-from itertools import groupby, islice
+from itertools import islice
 import logging
 from pathlib import Path
 import sys
 
 import numpy as np
 
-from preprocess.origindata_masks import assign_parts
+from preprocess.origindata_masks import at_points
 
 LOG = logging.getLogger(__name__)
 
@@ -28,13 +28,7 @@ def prompt_order(n):
 
 
 class QualityInpaint:
-    max_side = 960
-    window = 48
-    WINDOWS = {640: 100, 960: 48, 1280: 28}
-    PROMPTS = ("person", "hand", "wrist", "forearm", "wristband", "wristwatch",
-               "wrist sensor", "sleeve cuff")
-
-    def __init__(self, weights, max_side=960):
+    def __init__(self, weights):
         import torch
         from sam3.model_builder import build_sam3_video_predictor
 
@@ -49,8 +43,6 @@ class QualityInpaint:
 
         if not torch.cuda.is_available():
             raise RuntimeError("quality mode requires CUDA for SAM3 and ProPainter")
-        self.max_side = max_side
-        self.window = self.WINDOWS[max_side]
         self.device = torch.device("cuda:0")
         pp = weights / "propainter"
         self.raft = RAFT_bi(str(pp / "raft-things.pth"), self.device)
@@ -66,7 +58,7 @@ class QualityInpaint:
     def track_instances(self, images):
         """Keep distinct instances for later assignment in the original pixel coordinates."""
         regions = [[] for _ in images]
-        for text in self.PROMPTS:
+        for text in ("person", "hand", "forearm", "wristband"):
             session = self.predictor.handle_request(
                 dict(type="start_session", resource_path=images))["session_id"]
             try:
@@ -90,14 +82,13 @@ class QualityInpaint:
                     for candidate in masks:
                         mask = np.asarray(candidate, dtype=bool).squeeze()
                         if mask.ndim == 2 and 0 < mask.mean() < 0.60:
-                            regions[idx].append((text, mask.shape, np.packbits(mask)))
+                            regions[idx].append((mask.shape, np.packbits(mask)))
             finally:
                 self.predictor.handle_request(dict(type="close_session", session_id=session))
         return regions
 
     def instances(self, episode):
         """Decode a bounded proxy stream. Join back to full resolution by index AND PTS."""
-        from preprocess.origindata_geometry import world_segments
         from preprocess.origindata_video import source_frames
 
         def proxy():
@@ -106,13 +97,8 @@ class QualityInpaint:
                 image.thumbnail((960, 960))
                 yield idx, pts, image
 
-        segments = world_segments(episode)
-        for _, segment in groupby(proxy(), key=lambda row: segments[row[0]]):
-            yield from self._segment_instances(segment)
-
-    def _segment_instances(self, segment):
         pending = {}
-        for block, last in chunks(segment, 400, 50):
+        for block, last in chunks(proxy(), 400, 50):
             masks = self.track_instances([row[2] for row in block])
             for i, (idx, pts, _) in enumerate(block):
                 instances = pending.pop(idx, []) + masks[i]
@@ -121,65 +107,60 @@ class QualityInpaint:
                 else:
                     pending[idx] = instances
 
-    assign = staticmethod(assign_parts)
-
     @staticmethod
-    def blend(old, new, alpha):
+    def assign(regions, prompts, wanted, shape):
         import cv2
 
-        if old is None or new is None:
-            return new if old is None else old
-        if old.shape != new.shape:
-            old = cv2.resize(old, new.shape[1::-1])
-        return cv2.addWeighted(old, 1-alpha, new, alpha, 0)
-
-    def predict_bounded(self, block):
-        """Retry OOM with smaller overlapping windows before reducing spatial detail."""
-        if not any(job.mask is not None for job in block):
-            return {}
-        if len(block) <= self.window:
-            try:
-                return self.predict(block)
-            except RuntimeError as exc:
-                if "out of memory" not in str(exc).lower():
-                    LOG.warning("ProPainter failed on %d..%d: %s", block[0].index, block[-1].index, exc)
-                    return {}
-            # Free traceback-held tensors before retrying.
-            import torch
-            torch.cuda.empty_cache()
-            if len(block) > 8:
-                self.window = max(8, len(block)//2)
-            elif self.max_side > 640:
-                self.max_side = 960 if self.max_side == 1280 else 640
-            else:
-                LOG.warning("ProPainter OOM at minimum size on %d..%d", block[0].index, block[-1].index)
-                return {}
-            LOG.warning("ProPainter OOM at frame %d, retry max_side=%d window=%d",
-                        block[0].index, self.max_side, self.window)
-            return self.predict_bounded(block)
-        overlap = self.window // 5
-        results = {}
-        for sub, _ in chunks(block, self.window, overlap):
-            offset = sub[0].index - block[0].index
-            for i, image in self.predict_bounded(sub).items():
-                key = offset + i
-                results[key] = self.blend(results.get(key), image, (i+1)/(overlap+1))
-        return results
+        masks = [None, None]
+        for dims, packed in regions:
+            small = np.unpackbits(packed, count=int(np.prod(dims))).reshape(dims)
+            mask = cv2.resize(small, shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
+            # Resolve merged person masks by nearest same-side palm/arm track.
+            matches = []
+            for side, prompt in enumerate(prompts):
+                if prompt is None:
+                    continue
+                anchors = np.vstack((prompt.points, prompt.arm))
+                if at_points(mask, anchors).any():
+                    matches.append((side, anchors))
+            if not matches:
+                continue
+            if len(matches) == 2:
+                from scipy.spatial import cKDTree
+                anchors = np.vstack([pts for _, pts in matches])
+                sides = np.concatenate([np.full(len(pts), s) for s, pts in matches])
+                y, x = np.nonzero(mask)
+                nearest = sides[cKDTree(anchors).query(np.column_stack((x, y)))[1]]
+            for side, _ in matches:
+                if not wanted[side]:
+                    continue
+                part = mask
+                if len(matches) == 2:
+                    part = mask.copy()
+                    part[y[nearest != side], x[nearest != side]] = False
+                if at_points(part, prompts[side].other).any():
+                    continue
+                masks[side] = part if masks[side] is None else masks[side] | part
+        return masks
 
     def repair(self, jobs):
-        """Blend context in order, including across a change in repair resolution."""
+        """80 central frames with up to 10 context frames on each side."""
         import cv2
 
         pending = {}
-        overlap = self.window // 5
-        LOG.info("ProPainter max_side=%d window=%d overlap=%d", self.max_side, self.window, overlap)
-        for block, last in chunks(jobs, self.window, overlap):
-            predictions = self.predict_bounded(block)
+        for block, last in chunks(jobs, 100, 20):
+            try:
+                predictions = self.predict(block) if any(job.mask is not None for job in block) else {}
+            except RuntimeError as exc:
+                LOG.warning("ProPainter failed for frames %d to %d: %s", block[0].index, block[-1].index, exc)
+                predictions = {}
             for i, job in enumerate(block):
                 image = predictions.get(i)
                 old = pending.pop(job.index, None)
-                image = self.blend(old, image, (i+1)/(overlap+1))
-                if not last and i >= len(block)-overlap:
+                if old is not None:
+                    alpha = (i+1)/21
+                    image = old if image is None else cv2.addWeighted(old, 1-alpha, image, alpha, 0)
+                if not last and i >= len(block)-20:
                     pending[job.index] = image
                     continue
                 cleaned = job.image
@@ -200,12 +181,11 @@ class QualityInpaint:
         # RAFT requires a pair even for a one-frame episode.
         jobs = block if len(block) > 1 else block * 2
         h, w = jobs[0].image.shape[:2]
-        scale = min(1., self.max_side / max(h, w))
+        scale = min(1., 640 / max(h, w))
         size = tuple(max(128, round(s * scale / 8) * 8) for s in (w, h))
-        LOG.info("ProPainter frames %d..%d at %dx%d", block[0].index, block[-1].index, *size)
         images = np.stack([cv2.resize(job.image, size, interpolation=cv2.INTER_AREA) for job in jobs])
         mask = np.stack([np.zeros(size[::-1], np.uint8) if job.mask is None else
-                         cv2.resize((job.mask & ~job.protect).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST)
+                         cv2.resize(job.mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST)
                          for job in jobs])
         with torch.inference_mode(), torch.autocast("cuda", enabled=False):
             rgb = torch.from_numpy(images[..., ::-1].copy()).to(self.device).float().permute(0, 3, 1, 2)

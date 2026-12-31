@@ -227,9 +227,6 @@ def load_view(source_path, gripper):
                 if "inpaint_valid_by_side" in h5 else None
             ),
             "projectionMode": array(h5, "projection_mode", (n, 2)).tolist() if "projection_mode" in h5 else None,
-            "projectionSource": array(h5, "projection_source", (n, 2)).tolist() if "projection_source" in h5 else None,
-            "projectionFailure": (array(h5, "projection_failure_reason", (n, 2)).tolist()
-                                  if "projection_failure_reason" in h5 else None),
         }
     return pts, summary, errors
 

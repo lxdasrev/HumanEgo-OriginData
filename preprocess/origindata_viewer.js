@@ -236,14 +236,7 @@ function showStatus(i) {
         const projection = data.projectionMode ? "，" + (modes[data.projectionMode[i][j]] || "未知")
             : (data.projectionValid ? "，投影" + (data.projectionValid[i][j] ? "有效" : "无效") : "");
         const inpaint = data.inpaintValidBySide ? "，" + (data.inpaintValidBySide[i][j] ? "已修补" : "未修补") : "";
-        const sources = ["", "全图检测", "局部检测", "标定投影", "邻帧配准", "插值配准",
-                         "RGB 二维点", "供方二维点", "局部掌点"];
-        const failures = ["", "源手缺失", "姿态无效", "缺少二维参考", "可用点不足",
-                          "指尖不可见", "配准未通过", "线框出画", "投影异常"];
-        const source = sources[data.projectionSource?.[i][j]];
-        const reason = failures[data.projectionFailure?.[i][j]];
-        return label + "姿态" + (data.poseValid[i][j] ? "有效" : "无效") + action + projection
-            + (source ? "（" + source + "）" : "") + (reason ? "，直接投影受限于" + reason : "") + inpaint
+        return label + "姿态" + (data.poseValid[i][j] ? "有效" : "无效") + action + projection + inpaint
             + (data.restarts[i][j] ? "，回放重新起步" : "");
     });
     if (data.inpaintValid && !data.inpaintValidBySide) {

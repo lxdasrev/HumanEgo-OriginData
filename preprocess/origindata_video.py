@@ -3,7 +3,7 @@ from collections import deque
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import groupby, islice
+from itertools import islice
 import logging
 from pathlib import Path
 from shutil import copyfile
@@ -11,10 +11,8 @@ from shutil import copyfile
 import numpy as np
 
 from preprocess.origindata_geometry import gripper_vertices, opening_axis
-from preprocess.origindata_projection import FAILURE_NAMES, SOURCE_NAMES, reference_failure
 from preprocess.origindata_masks import (
-    MAX_GAP, HandPrompt, include_wearable, partition, protect_hand, prepare_region, read_mask_overrides,
-    recover_arm_mask, refine_anatomy,
+    MAX_GAP, HandPrompt, include_wearable, protect_hand, prepare_region, read_mask_overrides, recover_arm_mask,
 )
 
 
@@ -237,10 +235,6 @@ class VideoFrame:
     masks: list
     manual: np.ndarray
     protect: np.ndarray
-    supplied: np.ndarray
-    sources: np.ndarray
-    failures: np.ndarray
-    parts: list
 
 
 def projected_lines(frame, side, transform, track, projector, finger_length, root_depth):
@@ -255,11 +249,8 @@ def video_frames(episode, track, settings, projector, detector, inpainter, arm_o
     xyz = episode.hand("joints_3d_camera_m")
     supplied = episode.hand("joints_2d_pixel")
     detected = episode.hand("detected")
-    supplied[~detected] = np.nan
-    supplied[(supplied == 0).all(axis=-1)] = np.nan
     tips = (settings.joint_indices[2], settings.joint_indices[4])
     instances = inpainter.instances(episode) if hasattr(inpainter, "instances") else None
-    previous = None
     for idx, (source, pts) in enumerate(source_frames(episode)):
         if (source.width, source.height) != projector.resolution:
             raise ValueError(f"frame {idx}: resolution differs from the projection profile")
@@ -277,28 +268,15 @@ def video_frames(episode, track, settings, projector, detector, inpainter, arm_o
         points = np.where(np.isfinite(reference).all(axis=-1, keepdims=True), reference, supplied[idx])
         points[~present] = np.nan
         transforms, lines = [None, None], [(), ()]
-        sources = np.zeros(2, dtype=np.uint8)
-        failures = np.where(detected[idx], FAILURE_NAMES.index("invalid_pose"),
-                            FAILURE_NAMES.index("not_detected")).astype(np.uint8)
         errors = np.full(2, np.nan)
         for side in np.flatnonzero(track.pose_valid[idx]):
             try:
                 transform, errors[side] = projector.register(xyz[idx, side], confirmed[side], tips)
-                if transform is None:
-                    failures[side] = FAILURE_NAMES.index(reference_failure(
-                        projector, xyz[idx, side], confirmed[side], tips))
-                else:
+                if transform is not None:
                     lines[side] = projected_lines(idx, side, transform, track, projector, finger_length, root_depth)
                     if lines[side]:
                         transforms[side] = transform
-                        cropped = getattr(detector, "cropped", (False, False))[side]
-                        name = ("rgb_crop" if cropped else "rgb") if projector.automatic else "profile"
-                        sources[side] = SOURCE_NAMES.index(name)
-                        failures[side] = 0
-                    else:
-                        failures[side] = FAILURE_NAMES.index("outside_image")
             except (cv2.error, np.linalg.LinAlgError) as exc:
-                failures[side] = FAILURE_NAMES.index("projection_error")
                 LOG.warning("episode %s frame %s side %s projection failed: %s", episode.id, idx, side, exc)
 
         protect = protected[idx] if idx in protected else np.zeros(shape, dtype=bool)
@@ -308,14 +286,11 @@ def video_frames(episode, track, settings, projector, detector, inpainter, arm_o
         ]
         wanted = present & ~manual & np.array([prompt is not None for prompt in prompts])
         masks = [None, None]
-        parts = [{}, {}]
         if instances is not None:
             number, stamp, regions = next(instances)
             if number != idx or stamp != pts:
                 raise ValueError(f"segmentation timing mismatch at {idx}")
-            if previous is not None and track.segment[idx] != track.segment[previous.index]:
-                previous = None
-            masks, parts = inpainter.assign(regions, prompts, wanted, shape, previous)
+            masks = inpainter.assign(regions, prompts, wanted, shape)
         elif wanted.any():
             try:
                 masks = inpainter.masks(image, prompts, wanted)
@@ -324,27 +299,13 @@ def video_frames(episode, track, settings, projector, detector, inpainter, arm_o
         for side in np.flatnonzero(present):
             candidate = arm_overrides[idx, side] if manual[side] else masks[side]
             masks[side] = None
-            direct = parts[side]
-            parts[side] = {}
             if candidate is None or candidate.shape != shape:
                 continue
             candidate = np.asarray(candidate, dtype=bool) & ~protect
-            if not manual[side] and prompts[side] is not None:
-                candidate = refine_anatomy(image, candidate, points[side], prompts[side],
-                                           direct.get("wearable")) & ~protect
             if accepts_mask(candidate, prompts[side], manual[side]):
-                if not manual[side]:
-                    prompt = prompts[side]
-                    if "wearable" not in direct:
-                        candidate = include_wearable(image, candidate, points[side], prompt, direct) & ~protect
-                    band = direct.get("wearable")
-                    parts[side] = partition(candidate, prompt)
-                    if band is not None:
-                        parts[side]["wearable"] = band & candidate
                 masks[side] = candidate
-        previous = VideoFrame(idx, pts, image, confirmed, points, present, transforms, lines, errors,
-                              prompts, masks, manual, protect, supplied[idx], sources, failures, parts)
-        yield previous
+        yield VideoFrame(idx, pts, image, confirmed, points, present, transforms, lines, errors,
+                         prompts, masks, manual, protect)
 
 
 def temporal_transform(current, previous, following, side):
@@ -381,34 +342,15 @@ def temporal_transform(current, previous, following, side):
     return None, False
 
 
-def image_space_gripper(reference, xyz, settings, projector, width, mode, finger_length, root_depth,
-                        *, partial=False):
+def image_space_gripper(reference, xyz, settings, projector, width, mode, finger_length, root_depth):
     """Estimate pixels per metre on the palm, never derive jaw opening from RGB."""
     ids = list(settings.joint_indices)
     wrist, thumb_root, thumb, index_root, index = reference[ids]
-    visible = projector.visible_pixels(reference)
-    if not np.isfinite(width) or (not visible[ids].all() and not partial):
+    if not np.isfinite(width) or not projector.visible_pixels(reference[ids]).all():
         return ()
-    if partial:
-        if not visible[ids[2:5]].all():
-            return ()
-        # For a cropped wrist, use visible MCP -> PIP directions. Never move
-        # the jaw centre to the image boundary or fabricate a missing tip.
-        pairs = [(i, i+1) for i in (5, 9, 13, 17) if visible[[i, i+1]].all()]
-        if len(pairs) < 2:
-            return ()
-        forward = np.median([reference[j]-reference[i] for i, j in pairs], axis=0)
-        if not visible[ids[1]]:
-            if not visible[3]:
-                return ()
-            thumb_root = reference[3]
-        wrist = (thumb_root + index_root)/2 - forward
     a, b = ids[1], ids[3]
     ratios = []
-    anchors = [(a, b), (ids[0], b), (5, 17), (0, 9)]
-    if partial:
-        anchors.extend([(5, 13), (9, 17), *pairs])
-    for i, j in anchors:
+    for i, j in ((a, b), (ids[0], b), (5, 17), (0, 9)):
         px = np.linalg.norm(reference[i] - reference[j])
         metres = np.linalg.norm(xyz[i] - xyz[j])
         if 0.005 < metres < 0.25 and px > 2 and projector.visible_pixels(reference[[i, j]]).all():
@@ -429,30 +371,6 @@ def image_space_gripper(reference, xyz, settings, projector, width, mode, finger
     return projector.clip_segments(center + jaws[:, :1]*across + jaws[:, 1:2]*(approach/length))
 
 
-def supplier_gripper(frame, side, xyz, settings, projector, width, mode, finger_length, root_depth):
-    """Use only the detected side's own track. No synthetic 3D pose or opening."""
-    if getattr(frame, "supplied", None) is None:
-        return (), "hidden"
-    points = frame.supplied[side]
-    inside = projector.visible_pixels(points)
-    ids = list(settings.joint_indices)
-    if not inside[[ids[2], ids[4]]].all() or inside.sum() < 5:
-        return (), "hidden"
-    palm = [i for i in (0, 2, 5, 9, 13, 17) if inside[i]]
-    if len(palm) < 3:
-        return (), "hidden"
-    span = np.linalg.norm(np.ptp(points[palm], axis=0))
-    if not 4 <= span <= max(projector.resolution) * 0.8:
-        return (), "hidden"
-    center = points[[ids[2], ids[4]]].mean(axis=0)
-    if np.linalg.norm(center - points[palm].mean(axis=0)) > 6 * span:
-        return (), "hidden"
-    partial = not inside[ids].all()
-    lines = image_space_gripper(points, xyz, settings, projector, width, mode, finger_length,
-                                root_depth, partial=partial)
-    return lines, "partial_palm" if partial else "supplier_2d"
-
-
 def draw_frame(current, previous, following, xyz, track, settings, projector, finger_length, root_depth):
     import cv2
 
@@ -460,7 +378,6 @@ def draw_frame(current, previous, following, xyz, track, settings, projector, fi
     mode = np.array([RELIABLE if segments else HIDDEN for segments in lines], dtype=np.uint8)
     interpolated = np.zeros(2, dtype=bool)
     errors = current.errors.copy()
-    sources = getattr(current, "sources", np.zeros(2, dtype=np.uint8))
     idx = current.index
     tips = (settings.joint_indices[2], settings.joint_indices[4])
     for side in np.flatnonzero(current.present & (mode == HIDDEN)):
@@ -473,18 +390,12 @@ def draw_frame(current, previous, following, xyz, track, settings, projector, fi
                         ok, errors[side] = projector.quality(xyz[idx, side], current.reference[side], tips, transform)
                         mode[side] = RELIABLE if ok else APPROXIMATE_3D
                         interpolated[side] = filled
-                        sources[side] = SOURCE_NAMES.index("interpolated" if filled else "neighbor")
                         continue
-            args = (xyz[idx, side], settings, projector, track.width_m[idx, side],
-                    track.mode, finger_length, root_depth)
-            source = "rgb_2d"
-            if projector.automatic:
-                lines[side] = image_space_gripper(current.reference[side], *args)
-            if not lines[side]:
-                lines[side], source = supplier_gripper(current, side, *args)
+            lines[side] = image_space_gripper(
+                current.reference[side], xyz[idx, side], settings, projector, track.width_m[idx, side],
+                track.mode, finger_length, root_depth)
             if lines[side]:
                 mode[side] = APPROXIMATE_2D
-                sources[side] = SOURCE_NAMES.index(source)
         except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
             LOG.debug("frame %s side %s fallback projection failed: %s", idx, side, exc)
     return lines, mode, interpolated, errors
@@ -496,50 +407,20 @@ def accepts_mask(mask, prompt, manual):
     return prompt is not None and prompt.accepts(mask)
 
 
-def preview_image(image, final, protect, masks, valid, recovered, bands):
-    """BGR display on the original pixels. Later layers take precedence."""
-    import cv2
-
-    layer = image.copy()
-    if final is not None:
-        for side, color in enumerate(((0, 0, 255), (255, 0, 0))):
-            if valid[side]:
-                grown = cv2.dilate(masks[side].astype(np.uint8), np.ones((15, 15), np.uint8))
-                layer[final & (grown != 0)] = color
-        for side, color in enumerate(((0, 0, 255), (255, 0, 0))):
-            if valid[side]:
-                layer[final & masks[side]] = color
-        for regions, color in ((bands, (0, 255, 255)), (recovered, (190, 0, 205))):
-            for side in np.flatnonzero(valid):
-                if regions[side] is not None:
-                    layer[regions[side] & final] = color
-    layer[protect] = (0, 255, 0)
-    return cv2.addWeighted(image, 0.46, layer, 0.54, 0)
-
-
-def prepare_mask(current, previous, following, preview=None):
+def prepare_mask(current, previous, following):
     masks = current.masks.copy()
-    recovered = [None, None]
-    bands = [p.get("wearable") for p in current.parts]
     for side in np.flatnonzero(current.present & ~current.manual):
-        prompt = current.prompts[side]
-        additions = {}
-        for part in ("hand", "arm", "wearable"):
-            recovered_part = recover_arm_mask(previous, current, following, side, prompt, part)
-            if recovered_part is not None:
-                additions[part] = recovered_part
-        if not additions:
-            continue
-        extra = np.logical_or.reduce(list(additions.values())) & ~current.protect
-        if masks[side] is not None:
-            extra &= ~masks[side]
-        candidate = extra if masks[side] is None else masks[side] | extra
-        if extra.any() and accepts_mask(candidate, prompt, False):
-            recovered[side] = extra
-            masks[side] = candidate
-            if "wearable" in additions:
-                band = additions["wearable"]
-                bands[side] = band if bands[side] is None else bands[side] | band
+        candidate = recover_arm_mask(previous, current, following, side, current.prompts[side])
+        if candidate is not None:
+            if masks[side] is not None:
+                candidate |= masks[side]
+            candidate &= ~current.protect
+            if accepts_mask(candidate, current.prompts[side], False):
+                masks[side] = candidate
+
+        if masks[side] is not None and current.prompts[side] is not None:
+            masks[side] = include_wearable(
+                current.image, masks[side], current.points[side], current.prompts[side])
 
     valid = np.array([mask is not None for mask in masks])
     while valid.any():
@@ -552,24 +433,11 @@ def prepare_mask(current, previous, following, preview=None):
         if np.array_equal(valid, confirmed):
             break
         valid = confirmed
-    mask = None
-    if valid.any():
-        mask = np.logical_or.reduce([masks[side] for side in np.flatnonzero(valid)]) & ~protect
-        neighbors = [f.image for f in (*previous[-1:], *following[:1])]
-        mask, protect = prepare_region(current.image, mask, current.points, protect, neighbors)
-        for side in np.flatnonzero(valid):
-            valid[side] = (mask & masks[side]).any()
-        if not valid.any():
-            mask = None
-    else:
-        protect = current.protect
-    if preview is not None:
-        preview(preview_image(current.image, mask, protect, masks, valid, recovered, bands), current.pts)
-
-    def included(regions):
-        return [bool(valid[s] and regions[s] is not None and (regions[s] & mask).any()) for s in range(2)]
-
-    return mask, protect, valid, included(recovered), included(bands)
+    if not valid.any():
+        return None, current.protect, valid
+    mask = np.logical_or.reduce([masks[side] for side in np.flatnonzero(valid)]) & ~protect
+    mask, protect = prepare_region(current.image, mask, current.points, protect)
+    return mask, protect, valid
 
 
 @dataclass
@@ -602,18 +470,14 @@ def repair_frames(inpainter, jobs):
 
 
 def export_videos(episode, folder, track, settings, projector, inpainter, finger_length, root_depth, *,
-                  detector=None, mask_overrides=None, mask_preview=False):
+                  detector=None, mask_overrides=None):
     if projector.automatic and detector is None:
         raise ValueError("automatic projection requires a hand detector")
     arm, protected = read_mask_overrides(mask_overrides, episode, projector.resolution)
     original_path = folder / "original.mp4"
     overlay_paths = [folder / name for name in ("original_overlay.mp4", "inpainted_overlay.mp4")]
     modes = np.zeros((episode.length, 2), dtype=np.uint8)
-    sources = np.zeros_like(modes)
-    failures = np.zeros_like(modes)
     interpolated = np.zeros_like(modes, dtype=bool)
-    recovered = np.zeros_like(interpolated)
-    wearable = np.zeros_like(interpolated)
     side_valid = np.zeros_like(interpolated)
     full_valid = np.zeros(episode.length, dtype=bool)
     override_valid = np.zeros_like(interpolated)
@@ -624,7 +488,7 @@ def export_videos(episode, folder, track, settings, projector, inpainter, finger
     frames = video_frames(episode, track, settings, projector, detector, inpainter, arm, protected,
                           finger_length, root_depth)
 
-    def jobs(preview):
+    def jobs():
         previous = deque(maxlen=5)
         pending = deque(islice(frames, 6))
         while pending:
@@ -634,8 +498,7 @@ def export_videos(episode, folder, track, settings, projector, inpainter, finger
             after = [f for f in pending if track.segment[f.index] == track.segment[idx]]
             lines, modes[idx], interpolated[idx], errors[idx] = draw_frame(
                 current, before, after, xyz, track, settings, projector, finger_length, root_depth)
-            sources[idx], failures[idx] = current.sources, current.failures
-            mask, guard, valid, recovered[idx], wearable[idx] = prepare_mask(current, before, after, preview)
+            mask, guard, valid = prepare_mask(current, before, after)
             yield RenderJob(idx, current.pts, current.image, lines, mask, guard, valid,
                             current.present, current.manual)
             previous.append(current)
@@ -646,16 +509,7 @@ def export_videos(episode, folder, track, settings, projector, inpainter, finger
     with closing(frames), ExitStack() as stack:
         w, h = projector.resolution
         original_overlay, inpainted_overlay = [stack.enter_context(video_writer(path, w, h, fps)) for path in overlay_paths]
-        preview = None
-        if mask_preview:
-            overlay_paths.append(folder / "mask_preview.mp4")
-            preview = stack.enter_context(video_writer(overlay_paths[-1], w, h, fps))
-        stream = jobs(preview)
-        if hasattr(inpainter, "repair"):
-            groups = groupby(stream, key=lambda job: track.segment[job.index])
-            repaired = (item for _, group in groups for item in inpainter.repair(group))
-        else:
-            repaired = repair_frames(inpainter, stream)
+        repaired = inpainter.repair(jobs()) if hasattr(inpainter, "repair") else repair_frames(inpainter, jobs())
         for job, cleaned in repaired:
             idx = job.index
             if idx != len(timestamps):
@@ -677,10 +531,6 @@ def export_videos(episode, folder, track, settings, projector, inpainter, finger
         "original_video_method": method,
         "projection_valid": modes == RELIABLE,
         "projection_mode": modes,
-        "projection_source": sources,
-        "projection_failure_reason": failures,
-        "mask_recovered_by_side": recovered,
-        "wearable_mask_by_side": wearable,
         "projection_interpolated": interpolated,
         "inpaint_valid": full_valid,
         "inpaint_valid_by_side": side_valid,
